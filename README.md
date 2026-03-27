@@ -1,6 +1,6 @@
 # Canvas Assignment Scraper
 
-A minimal Python CLI tool that scrapes a Canvas assignment page and exports it to Markdown while preserving core formatting (headings, bold/italics, lists, links, and code blocks).
+A minimal Python CLI tool that scrapes a Canvas assignment page and exports it to Markdown while preserving core formatting (headings, bold/italics, lists, links, and code blocks). Written using GitHub Copilot.
 
 ## Requirements
 
