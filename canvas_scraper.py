@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -11,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
@@ -56,6 +58,12 @@ def parse_args() -> argparse.Namespace:
         default="chromium",
         help="Browser channel to use. 'chrome'/'msedge' require local installation.",
     )
+    parser.add_argument(
+        "--auth-mode",
+        choices=("auto", "token", "browser"),
+        default="auto",
+        help="Authentication mode: auto (prefer token), token (API only), or browser.",
+    )
     args = parser.parse_args()
 
     if not args.assignment_url and not args.input_html:
@@ -80,6 +88,10 @@ def get_credentials() -> tuple[str, str]:
     if not username or not password:
         raise RuntimeError("Missing 'username' or 'password' in .env.")
     return username, password
+
+
+def get_access_token() -> str:
+    return (os.getenv("CANVAS_ACCESS_TOKEN") or "").strip()
 
 
 def normalize_assignment_url(url: str, domain: str) -> str:
@@ -254,6 +266,43 @@ def scrape_live_assignment(
     return extract_title_and_html(html)
 
 
+def parse_assignment_identifiers(assignment_url: str) -> tuple[str, str]:
+    match = re.search(r"/courses/(\d+)/assignments/(\d+)", urlparse(assignment_url).path)
+    if not match:
+        raise RuntimeError(
+            "assignment URL must include /courses/<course_id>/assignments/<assignment_id> for token mode."
+        )
+    return match.group(1), match.group(2)
+
+
+def scrape_assignment_via_api(assignment_url: str, domain: str, access_token: str) -> tuple[str, str]:
+    course_id, assignment_id = parse_assignment_identifiers(assignment_url)
+    endpoint = (
+        f"https://{domain}/api/v1/courses/{course_id}/assignments/{assignment_id}"
+        "?include[]=description"
+    )
+    request = Request(
+        endpoint,
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/json",
+        },
+    )
+    try:
+        with urlopen(request, timeout=30) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:
+        raise RuntimeError(
+            "Failed to fetch assignment via Canvas API. Verify CANVAS_ACCESS_TOKEN scope and permissions."
+        ) from exc
+
+    title = (payload.get("name") or "").strip()
+    description_html = payload.get("description")
+    if not title or not description_html:
+        raise RuntimeError("Canvas API response did not include assignment name/description.")
+    return title, description_html
+
+
 def scrape_from_local_html(input_html: str) -> tuple[str, str]:
     html_path = Path(input_html)
     if not html_path.exists():
@@ -265,22 +314,38 @@ def main() -> int:
     args = parse_args()
 
     try:
+        load_dotenv()
         if args.input_html:
             title, html_fragment = scrape_from_local_html(args.input_html)
         else:
             domain = get_configured_domain()
-            username, password = get_credentials()
             assignment_url = normalize_assignment_url(args.assignment_url, domain)
-            title, html_fragment = scrape_live_assignment(
-                assignment_url,
-                domain,
-                username,
-                password,
-                args.headless,
-                args.poll_interval_seconds,
-                args.session_dir,
-                args.browser_channel,
+            access_token = get_access_token()
+
+            use_token_mode = args.auth_mode == "token" or (
+                args.auth_mode == "auto" and bool(access_token)
             )
+
+            if use_token_mode:
+                if not access_token:
+                    raise RuntimeError(
+                        "auth-mode is token, but CANVAS_ACCESS_TOKEN is missing in .env."
+                    )
+                title, html_fragment = scrape_assignment_via_api(
+                    assignment_url, domain, access_token
+                )
+            else:
+                username, password = get_credentials()
+                title, html_fragment = scrape_live_assignment(
+                    assignment_url,
+                    domain,
+                    username,
+                    password,
+                    args.headless,
+                    args.poll_interval_seconds,
+                    args.session_dir,
+                    args.browser_channel,
+                )
 
         markdown = html_to_markdown(title, html_fragment)
         output_path = Path(args.output)
